@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [v0.1.0](https://github.com/legrego/combustion_cloud/releases/tag/v0.1.0) - 2026-11-23
+
 - Initial async, read-only MeatNet Cloud client.
 - Email/password sign-in, refresh-token session restoration, coordinated renewal.
 - Account-linked device discovery, status/preferences reads, and cook metadata.

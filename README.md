@@ -27,16 +27,16 @@ device running the Combustion app to upload readings. A store account is separat
 Target temperatures, SafeCook configuration and other physical commands continue
 to require Bluetooth. See [Combustion's MeatNet Cloud overview](https://combustion.inc/pages/features/meat-net-cloud-watch-your-cook-from-anywhere).
 
-## Install from this checkout
+## Install
 
 Requires Python 3.11 or newer:
 
 ```sh
-python -m pip install .
+python -m pip install combustion_cloud
 ```
 
 The runtime dependency is `aiohttp>=3.14,<4`; earlier versions drop the
-live connection while a consumer is busy. There is no published PyPI release yet.
+live connection while a consumer is busy.
 
 ## Read linked devices
 
@@ -62,7 +62,8 @@ async def main():
 asyncio.run(main())
 ```
 
-For a runnable read-only example, use `python examples/watch.py`. It prompts locally
+For a runnable read-only example, see
+[`examples/watch.py`](https://github.com/legrego/combustion_cloud/blob/main/examples/watch.py). It prompts locally
 and prints temperatures without logging passwords or tokens. Ctrl-C stops it.
 
 ## Listen for live updates
@@ -168,7 +169,7 @@ hex digits, the same as `combustion_ble`'s `Probe.serial_number_string`. Convert
 
 ## Home Assistant integration
 
-See [the integration notes](docs/home-assistant.md). A minimal session setup is:
+See [the integration notes](https://github.com/legrego/combustion_cloud/blob/main/docs/home-assistant.md). A minimal session setup is:
 
 ```python
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -227,6 +228,6 @@ python -m venv .venv
 ```
 
 Tests use synthetic account/device data and a local fake service, never user
-credentials or live accounts. See [protocol evidence](docs/protocol.md) for the
+credentials or live accounts. See [protocol evidence](https://github.com/legrego/combustion_cloud/blob/main/docs/protocol.md) for the
 verified contract and remaining uncertainty. This project is unofficial and is not
 affiliated with Combustion Inc. Licensed under Apache-2.0.
