@@ -4,7 +4,36 @@ import asyncio
 import getpass
 from contextlib import aclosing
 
-from combustion_cloud import CombustionCloudClient, CombustionCloudError, DeviceStore
+from combustion_cloud import (
+    AuthenticationError,
+    ClientClosedError,
+    CloudEvent,
+    CombustionCloudClient,
+    CombustionCloudError,
+    Connected,
+    DeviceStatus,
+    DeviceStore,
+    Disconnected,
+)
+
+
+def show(status: DeviceStatus) -> None:
+    print(status.identity.serial_number, "fresh:", status.is_fresh(), status.temperatures)
+
+
+async def reconcile(client: CombustionCloudClient, store: DeviceStore) -> None:
+    try:
+        snapshot = await client.get_snapshot()
+    except (AuthenticationError, ClientClosedError):
+        raise
+    except CombustionCloudError as error:
+        print(f"Could not read linked devices ({error}); waiting for live updates.")
+        return
+    for status in snapshot.statuses.values():
+        if store.update(status):
+            show(status)
+    for identity, error in snapshot.errors.items():
+        print(identity.serial_number, "could not be read:", error)
 
 
 async def main(email: str, password: str) -> None:
@@ -14,25 +43,15 @@ async def main(email: str, password: str) -> None:
         del password
         async with aclosing(client.events()) as events:
             async for event in events:
-                if event.type == "connected":
-                    print("Connected; reading linked devices.")
-                    account = await client.get_account()
-                    for device in account.devices:
-                        status = await client.get_status(device.serial_number)
-                        store.update(status)
-                        print(
-                            device.serial_number, "fresh:", status.is_fresh(), status.temperatures
-                        )
-                elif event.status is not None and store.update(event.status):
-                    status = event.status
-                    print(
-                        status.identity.serial_number,
-                        "fresh:",
-                        status.is_fresh(),
-                        status.temperatures,
-                    )
-                elif event.type == "disconnected":
-                    print("Connection interrupted; retrying shortly.")
+                match event:
+                    case Connected():
+                        print("Connected; reading linked devices.")
+                        await reconcile(client, store)
+                    case Disconnected(reason=reason, retry_after=seconds):
+                        print(f"Connection interrupted ({reason}); retrying in {seconds:.0f}s.")
+                    case CloudEvent(status=status) if status is not None:
+                        if store.update(status):
+                            show(status)
 
 
 if __name__ == "__main__":

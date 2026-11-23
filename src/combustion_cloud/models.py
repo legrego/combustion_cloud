@@ -2,15 +2,30 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypeAlias
 
-from .exceptions import ProtocolError
+from .exceptions import CombustionCloudError, ProtocolError
+from .frozen import freeze, thaw
+
+_LOGGER = logging.getLogger(__name__)
+
+UNKNOWN_PRODUCT = "UNKNOWN"
+DEFAULT_CLOCK_SKEW = timedelta(minutes=1)
+"""How far ahead of the local clock a sample time may be before it is not believed.
+
+Sample times come from whichever phone or WiFi accessory uploaded the reading.
+"""
+
+_PROBE_SERIAL = re.compile(r"[0-9A-Fa-f]{8}")
+_INVALID_PREDICTION_SECONDS = 131071
 
 
 class ProductType(StrEnum):
@@ -23,28 +38,39 @@ class ProductType(StrEnum):
     ENGINE = "ENGINE"
 
 
-def freeze(value: Any) -> Any:
-    """Recursively detach JSON data from mutable input containers."""
-    if isinstance(value, Mapping):
-        return MappingProxyType({key: freeze(item) for key, item in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(freeze(item) for item in value)
-    return value
+STATUS_EVENTS: Mapping[str, ProductType] = {
+    "probe_status_update": ProductType.PROBE,
+    "gauge_status_update": ProductType.GAUGE,
+    "engine_status_update": ProductType.ENGINE,
+}
 
 
-def timestamp(value: Any) -> datetime | None:
-    """Parse an optional ISO timestamp, rejecting naive or malformed timestamps."""
+class _Model:
+    """Shared conversion for the frozen dataclasses below."""
+
+    __slots__ = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return plain, JSON-compatible data for storage or diagnostics.
+
+        The result includes raw payloads, with account and device identifiers. Redact it
+        before sharing.
+        """
+        return {item.name: thaw(getattr(self, item.name)) for item in fields(self)}  # type: ignore[arg-type]
+
+
+def timestamp(value: Any, name: str = "timestamp") -> datetime | None:
+    """Parse an ISO timestamp with a timezone. Anything else is unknown, not a fatal error."""
     if value is None:
         return None
-    if not isinstance(value, str):
-        raise ProtocolError("Expected an ISO timestamp")
     try:
         result = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise ProtocolError("Invalid ISO timestamp") from None
-    if result.tzinfo is None:
-        raise ProtocolError("Timestamp must include a timezone")
-    return result.astimezone(UTC)
+        if result.tzinfo is not None:
+            return result.astimezone(UTC)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        pass
+    _LOGGER.debug("Ignoring unusable %s of type %s", name, type(value).__name__)
+    return None
 
 
 def _string(value: Any) -> str | None:
@@ -61,110 +87,240 @@ def _number(value: Any) -> float | None:
     return None
 
 
+def _integer(value: Any) -> int | None:
+    number = _number(value)
+    return int(number) if number is not None and number.is_integer() else None
+
+
 def product_type(value: Any) -> str:
     """Normalize status/association strings and the history API's numeric types."""
     # Only the numeric PROBE mapping has been confirmed against a live account.
     if value == 1 and not isinstance(value, bool):
         return ProductType.PROBE.value
-    return value if isinstance(value, str) and value else "UNKNOWN"
+    return value if isinstance(value, str) and value else UNKNOWN_PRODUCT
+
+
+def canonical_serial(value: str) -> str:
+    """Return the spelling the cloud uses: probe serials are 8 uppercase hex digits.
+
+    Serials in any other form, such as other products', are returned unchanged.
+    """
+    return value.upper() if _PROBE_SERIAL.fullmatch(value) else value
 
 
 @dataclass(frozen=True, slots=True)
-class DeviceIdentity:
+class DeviceIdentity(_Model):
     """Stable product type plus serial number, independent of transport address."""
 
     serial_number: str
+    """For probes, the 8 uppercase hex digits printed on the probe. This is the same text as
+    ``combustion_ble``'s ``Probe.serial_number_string``."""
     product_type: str
 
     @classmethod
-    def from_data(cls, data: Mapping[str, Any]) -> DeviceIdentity:
-        """Read either account associations or status payload identities."""
+    def probe(cls, serial_number: int) -> DeviceIdentity:
+        """Identify a probe by its numeric serial, as ``combustion_ble`` reports it."""
+        if not 0 <= serial_number <= 0xFFFFFFFF:
+            raise ValueError("Probe serial numbers are 32-bit unsigned integers")
+        return cls(f"{serial_number:08X}", ProductType.PROBE.value)
+
+    @property
+    def probe_serial(self) -> int | None:
+        """A probe's numeric serial, matching ``combustion_ble``'s ``Probe.serial_number``."""
+        if self.product_type == ProductType.PROBE and _PROBE_SERIAL.fullmatch(self.serial_number):
+            return int(self.serial_number, 16)
+        return None
+
+    @classmethod
+    def from_data(
+        cls, data: Mapping[str, Any], *, default_type: str = UNKNOWN_PRODUCT
+    ) -> DeviceIdentity:
+        """Read either account associations or status payload identities.
+
+        ``default_type`` applies when the payload doesn't state a recognizable product type.
+        """
         serial = data.get("device_serial_number") or data.get("serial_number")
         if not isinstance(serial, str) or not serial:
             raise ProtocolError("Device identity is missing a serial number")
-        return cls(serial, product_type(data.get("device_type") or data.get("type")))
+        kind = product_type(data.get("device_type") or data.get("type"))
+        return cls(canonical_serial(serial), default_type if kind == UNKNOWN_PRODUCT else kind)
 
 
 @dataclass(frozen=True, slots=True)
-class Account:
+class Account(_Model):
     """Account discovery result. Only associations are currently linked devices."""
 
     uid: str = field(repr=False)
     devices: tuple[DeviceIdentity, ...]
     raw: Mapping[str, Any] = field(repr=False)
+    skipped_associations: int = 0
+    """Associations that could not be read. When this is not 0, a device's absence from
+    ``devices`` does not mean it was unlinked."""
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any], uid: str) -> Account:
         """Keep unassociations in raw data, without discovering deleted devices."""
-        associations = data.get("associations", [])
-        if not isinstance(associations, list):
+        associations = data.get("associations")
+        if associations is None:
+            associations = []
+        if not isinstance(associations, (list, tuple)):
             raise ProtocolError("Account associations must be a list")
         devices = []
+        skipped = 0
         for item in associations:
-            if not isinstance(item, Mapping):
-                raise ProtocolError("Invalid device association")
-            devices.append(DeviceIdentity.from_data(item))
-        return cls(uid, tuple(dict.fromkeys(devices)), freeze(data))
+            try:
+                if not isinstance(item, Mapping):
+                    raise ProtocolError("Device association is not an object")
+                devices.append(DeviceIdentity.from_data(item))
+            except ProtocolError as error:
+                skipped += 1
+                _LOGGER.debug("Skipping a device association: %s", error)
+        return cls(uid, tuple(dict.fromkeys(devices)), freeze(data), skipped)
 
 
 @dataclass(frozen=True, slots=True)
-class Prediction:
+class Prediction(_Model):
     """Reported cooking state; no local countdown is invented for inactive predictions."""
 
     state: str | None
     mode: str | None
     type: str | None
     setpoint: float | None
-    remaining_seconds: float | None
+    remaining_seconds: int | None
+    """Seconds remaining when the sample was taken, following ``combustion_ble``: only while
+    ``PREDICTING``, 0 once removal is done, and otherwise ``None``."""
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any]) -> Prediction:
-        """Exclude the 17-bit invalid sentinel and predictions with no active type."""
+        """Exclude the 17-bit invalid sentinel and anything but an active prediction."""
+        state = _string(data.get("prediction_state"))
+        mode = _string(data.get("prediction_mode"))
         kind = _string(data.get("prediction_type"))
-        seconds = _number(data.get("raw_prediction_seconds"))
-        if kind in (None, "NONE") or seconds is None or not 0 <= seconds < 131071:
-            seconds = None
-        return cls(
-            _string(data.get("prediction_state")),
-            _string(data.get("prediction_mode")),
-            kind,
-            _number(data.get("set_point_temperature")),
-            seconds,
-        )
+        seconds: int | None = None
+        if mode in ("TIME_TO_REMOVAL", "REMOVAL_AND_RESTING") and kind in ("REMOVAL", "RESTING"):
+            if state == "PREDICTING":
+                raw = _number(data.get("raw_prediction_seconds"))
+                if raw is not None and 0 <= raw < _INVALID_PREDICTION_SECONDS:
+                    seconds = int(raw)
+            elif state == "REMOVAL_PREDICTION_DONE":
+                seconds = 0
+        return cls(state, mode, kind, _number(data.get("set_point_temperature")), seconds)
 
 
 @dataclass(frozen=True, slots=True)
-class FoodSafety:
-    """SafeCook program and reported progress, without recomputing food safety."""
+class CompletionCriteria(_Model):
+    """Parameters of a SafeCook program. Temperatures and the Z-value are Celsius."""
 
-    mode: str | None
-    product: str | None
-    serving: str | None
-    state: str | None
-    log_reduction: float | None
-    raw_program: Mapping[str, Any] = field(repr=False)
-    raw_status: Mapping[str, Any] = field(repr=False)
+    threshold_temperature: float
+    """Selected threshold reference temperature (``select_thresh_ref_temp``)."""
+    z_value: float
+    reference_temperature: float
+    d_value: float
+    """D-value at the reference temperature (``dvalue_at_rt``)."""
+    target_log_reduction: float
+    raw: Mapping[str, Any] = field(repr=False)
 
     @classmethod
-    def from_data(cls, data: Mapping[str, Any]) -> FoodSafety:
-        """Preserve new SafeCook fields for consumers without losing typed basics."""
-        program = data.get("food_safe_data") or {}
-        status = data.get("food_safe_status") or {}
-        if not isinstance(program, Mapping) or not isinstance(status, Mapping):
-            raise ProtocolError("Invalid food safety payload")
-        return cls(
-            _string(program.get("mode")),
-            _string(program.get("product_type")),
-            _string(program.get("serving")),
-            _string(status.get("state")),
-            _number(status.get("log_reduction")),
-            freeze(program),
-            freeze(status),
-        )
+    def from_data(cls, data: Any) -> CompletionCriteria | None:
+        """Read complete criteria. Missing or invalid values are never filled in."""
+        if data is None:
+            return None
+        if isinstance(data, Mapping):
+            threshold = _number(data.get("select_thresh_ref_temp"))
+            z_value = _number(data.get("z_value"))
+            reference = _number(data.get("ref_temp"))
+            d_value = _number(data.get("dvalue_at_rt"))
+            target = _number(data.get("target_log_reduction"))
+            if (
+                threshold is not None
+                and z_value is not None
+                and reference is not None
+                and d_value is not None
+                and target is not None
+            ):
+                return cls(threshold, z_value, reference, d_value, target, freeze(data))
+        _LOGGER.debug("Ignoring incomplete SafeCook completion_criteria")
+        return None
 
 
 @dataclass(frozen=True, slots=True)
-class DeviceStatus:
+class FoodSafeData(_Model):
+    """A probe's SafeCook program. Unfamiliar strings are preserved.
+
+    Probes report a program even when SafeCook is off; check :attr:`program_set` before using
+    the rest, or a probe's ``FoodSafeStatus``.
+    """
+
+    mode: str
+    product_type: str
+    serving: str
+    completion_criteria: CompletionCriteria | None
+    raw: Mapping[str, Any] = field(repr=False)
+
+    @property
+    def program_set(self) -> bool:
+        """Whether the probe has a SafeCook program.
+
+        ``False`` only for what the cloud reports when SafeCook is turned off in the app:
+        Simplified mode with the Default product, served immediately, without criteria. The
+        same program is all zeros over Bluetooth.
+        """
+        return (self.mode, self.product_type, self.serving) != (
+            "SIMPLIFIED",
+            "DEFAULT",
+            "IMMEDIATELY",
+        ) or self.raw.get("completion_criteria") is not None  # Unusable criteria aren't off.
+
+    @classmethod
+    def from_data(cls, data: Any) -> FoodSafeData | None:
+        """Read a reported program; ``None`` when absent, null or unusable."""
+        if data is None:
+            return None
+        if isinstance(data, Mapping):
+            mode = _string(data.get("mode"))
+            product = _string(data.get("product_type"))
+            serving = _string(data.get("serving"))
+            if mode is not None and product is not None and serving is not None:
+                criteria = CompletionCriteria.from_data(data.get("completion_criteria"))
+                return cls(mode, product, serving, criteria, freeze(data))
+        _LOGGER.debug("Ignoring unusable food_safe_data")
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class FoodSafeStatus(_Model):
+    """Reported SafeCook progress, without recomputing or inferring food safety."""
+
+    state: str
+    log_reduction: float
+    seconds_above_threshold: int
+    sequence_number: int
+    """Log sequence number of the status."""
+    raw: Mapping[str, Any] = field(repr=False)
+
+    @classmethod
+    def from_data(cls, data: Any) -> FoodSafeStatus | None:
+        """Read reported progress; ``None`` when absent, null or unusable."""
+        if data is None:
+            return None
+        if isinstance(data, Mapping):
+            state = _string(data.get("state"))
+            log_reduction = _number(data.get("log_reduction"))
+            seconds = _integer(data.get("seconds_above_threshold"))
+            sequence = _integer(data.get("sequence_number"))
+            if (
+                state is not None
+                and log_reduction is not None
+                and seconds is not None
+                and sequence is not None
+            ):
+                return cls(state, log_reduction, seconds, sequence, freeze(data))
+        _LOGGER.debug("Ignoring unusable food_safe_status")
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceStatus(_Model):
     """Device snapshot. A successful HTTP request alone does not imply freshness."""
 
     identity: DeviceIdentity
@@ -179,7 +335,8 @@ class DeviceStatus:
     battery_status: str | None
     sample_period_ms: float | None
     prediction: Prediction
-    food_safety: FoodSafety
+    food_safe_data: FoodSafeData | None
+    food_safe_status: FoodSafeStatus | None
     raw: Mapping[str, Any] = field(repr=False)
 
     @classmethod
@@ -188,15 +345,18 @@ class DeviceStatus:
         data: Mapping[str, Any],
         *,
         received_at: datetime | None = None,
+        default_type: str = UNKNOWN_PRODUCT,
     ) -> DeviceStatus:
         """Decode a REST or WebSocket snapshot. Enum strings stay forward-compatible."""
         temperatures = data.get("temperatures") or []
         selectors = data.get("virtual_sensors") or {}
-        if not isinstance(temperatures, (list, tuple)) or not isinstance(selectors, Mapping):
-            raise ProtocolError("Invalid temperature payload")
+        if not isinstance(temperatures, (list, tuple)):
+            raise ProtocolError("Invalid temperatures in device status")
+        if not isinstance(selectors, Mapping):
+            raise ProtocolError("Invalid virtual_sensors in device status")
         return cls(
-            DeviceIdentity.from_data(data),
-            timestamp(data.get("collected_timestamp")),
+            DeviceIdentity.from_data(data, default_type=default_type),
+            timestamp(data.get("collected_timestamp"), "collected_timestamp"),
             timestamp(data.get("timestamp")),
             received_at or datetime.now(UTC),
             tuple(_number(item) for item in temperatures),
@@ -207,7 +367,8 @@ class DeviceStatus:
             _string(data.get("battery_status")),
             _number(data.get("sample_period")),
             Prediction.from_data(data),
-            FoodSafety.from_data(data),
+            FoodSafeData.from_data(data.get("food_safe_data")),
+            FoodSafeStatus.from_data(data.get("food_safe_status")),
             freeze(data),
         )
 
@@ -225,19 +386,42 @@ class DeviceStatus:
         self,
         max_age: timedelta = timedelta(seconds=30),
         *,
+        clock_skew: timedelta = DEFAULT_CLOCK_SKEW,
         now: datetime | None = None,
     ) -> bool:
-        """Check source sample age, tolerating at most five seconds of clock skew."""
+        """Check source sample age. ``clock_skew`` limits how far in the future it may be."""
         if max_age.total_seconds() <= 0:
             raise ValueError("max_age must be positive")
+        if clock_skew.total_seconds() < 0:
+            raise ValueError("clock_skew must not be negative")
         if self.sampled_at is None:
             return False
         age = (now or datetime.now(UTC)) - self.sampled_at
-        return timedelta(seconds=-5) <= age <= max_age
+        return -clock_skew <= age <= max_age
 
 
 @dataclass(frozen=True, slots=True)
-class SessionPage:
+class Snapshot(_Model):
+    """The account's linked devices and each one's status, or why it could not be read."""
+
+    account: Account
+    statuses: Mapping[DeviceIdentity, DeviceStatus]
+    errors: Mapping[DeviceIdentity, CombustionCloudError]
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return plain data, listing statuses and errors by device."""
+        return {
+            "account": self.account.as_dict(),
+            "statuses": [status.as_dict() for status in self.statuses.values()],
+            "errors": [
+                {"identity": identity.as_dict(), "error": type(error).__name__}
+                for identity, error in self.errors.items()
+            ],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SessionPage(_Model):
     """One page of cook metadata; historical sample downloads are not yet implemented."""
 
     sessions: tuple[Mapping[str, Any], ...] = field(repr=False)
@@ -258,47 +442,103 @@ class SessionPage:
 
 
 @dataclass(frozen=True, slots=True)
-class CloudEvent:
-    """Stream lifecycle or server event; unknown server types retain their payload."""
+class Connected(_Model):
+    """The live stream connected. Read a snapshot: none is sent over the stream."""
+
+    at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Disconnected(_Model):
+    """The live stream was interrupted and reconnects after ``retry_after`` seconds."""
+
+    at: datetime
+    reason: str
+    """Description without URLs, tokens or server text."""
+    retry_after: float
+
+
+@dataclass(frozen=True, slots=True)
+class CloudEvent(_Model):
+    """A server message. Unknown types, and payloads that can't be read, are kept in raw."""
 
     type: str
     timestamp: datetime | None
     data: Mapping[str, Any] = field(repr=False)
-    status: DeviceStatus | None = None
+    """The payload when it is an object, and otherwise empty."""
+    status: DeviceStatus | None
+    """Set for device status updates that could be read."""
+    raw: Mapping[str, Any] = field(repr=False)
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any]) -> CloudEvent:
-        """Decode live status messages without requiring a closed set of event types."""
+        """Decode a message without requiring a closed set of event types or payloads."""
         kind, payload = data.get("type"), data.get("data")
-        if not isinstance(kind, str) or not isinstance(payload, Mapping):
-            raise ProtocolError("Invalid WebSocket event")
+        if not isinstance(kind, str):
+            raise ProtocolError("WebSocket message has no type")
         status = None
-        if kind in ("probe_status_update", "gauge_status_update", "engine_status_update"):
-            status = DeviceStatus.from_data(payload)
-        return cls(kind, timestamp(data.get("timestamp")), freeze(payload), status)
+        if isinstance(payload, Mapping) and (default_type := STATUS_EVENTS.get(kind)):
+            try:
+                # Gauge and Engine payloads don't state their product type.
+                status = DeviceStatus.from_data(payload, default_type=default_type.value)
+            except ProtocolError as error:
+                _LOGGER.debug("Ignoring the status in %s: %s", kind, error)
+        return cls(
+            kind,
+            timestamp(data.get("timestamp")),
+            freeze(payload if isinstance(payload, Mapping) else {}),
+            status,
+            freeze(data),
+        )
+
+
+StreamEvent: TypeAlias = Connected | Disconnected | CloudEvent
 
 
 class DeviceStore:
     """Optional timestamp-aware snapshot store; consumers own timers and availability UI."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, clock_skew: timedelta = DEFAULT_CLOCK_SKEW) -> None:
         self._devices: dict[DeviceIdentity, DeviceStatus] = {}
+        self._clock_skew = clock_skew
 
     @property
     def devices(self) -> Mapping[DeviceIdentity, DeviceStatus]:
         """Expose a read-only view of current snapshots."""
         return MappingProxyType(self._devices)
 
+    def remove(self, identity: DeviceIdentity) -> bool:
+        """Forget a device, such as one no longer linked. Return whether it was present."""
+        return self._devices.pop(identity, None) is not None
+
     def update(self, status: DeviceStatus) -> bool:
-        """Reject older samples, including stale REST snapshots after a live update."""
+        """Reject older samples, including stale REST snapshots after a live update.
+
+        A sample from an uploader whose clock is ahead never blocks believable samples, and
+        never replaces one.
+        """
         previous = self._devices.get(status.identity)
-        if previous is not None and previous.sampled_at is not None:
-            if status.sampled_at is None or status.sampled_at < previous.sampled_at:
-                return False
-            if status.sampled_at == previous.sampled_at:
-                if previous.published_at is not None and (
-                    status.published_at is None or status.published_at <= previous.published_at
-                ):
-                    return False
+        if previous is not None and self._supersedes(previous, status):
+            return False
         self._devices[status.identity] = status
         return True
+
+    def _is_future(self, status: DeviceStatus) -> bool:
+        return (
+            status.sampled_at is not None
+            and status.sampled_at - status.received_at > self._clock_skew
+        )
+
+    def _supersedes(self, previous: DeviceStatus, status: DeviceStatus) -> bool:
+        """Whether the stored snapshot should be kept over a new one."""
+        if previous.sampled_at is None:
+            return False
+        if status.sampled_at is None:
+            return True
+        if self._is_future(previous) != self._is_future(status):
+            return self._is_future(status)
+        if status.sampled_at != previous.sampled_at:
+            return status.sampled_at < previous.sampled_at
+        return previous.published_at is not None and (
+            status.published_at is None or status.published_at <= previous.published_at
+        )

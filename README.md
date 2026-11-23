@@ -35,7 +35,8 @@ Requires Python 3.11 or newer:
 python -m pip install .
 ```
 
-The runtime dependency is `aiohttp>=3.12,<4`. There is no published PyPI release yet.
+The runtime dependency is `aiohttp>=3.14,<4`; earlier versions drop the
+live connection while a consumer is busy. There is no published PyPI release yet.
 
 ## Read linked devices
 
@@ -53,7 +54,7 @@ async def main():
         await client.login(email, password)
         account = await client.get_account()
         for device in account.devices:
-            status = await client.get_status(device.serial_number)
+            status = await client.get_status(device)
             print(device.serial_number, status.is_fresh(), status.temperatures)
             print("Core:", status.virtual_temperature("core"))
 
@@ -69,31 +70,58 @@ and prints temperatures without logging passwords or tokens. Ctrl-C stops it.
 ```python
 from contextlib import aclosing
 
-from combustion_cloud import DeviceStore
+from combustion_cloud import (
+    ApiError,
+    CloudConnectionError,
+    CloudEvent,
+    Connected,
+    DeviceStore,
+    Disconnected,
+    ProtocolError,
+)
 
 store = DeviceStore()
 async with aclosing(client.events()) as events:
     async for event in events:
-        if event.type == "connected":
-            # No initial WebSocket snapshot is assumed. Reconcile on every connection.
-            account = await client.get_account()
-            for device in account.devices:
-                store.update(await client.get_status(device.serial_number))
-        elif event.status is not None:
-            if store.update(event.status):
-                print(event.status.identity, event.status.virtual_temperature("core"))
-        elif event.type == "disconnected":
-            print("Reconnecting in", event.data["retry_after"], "seconds")
+        match event:
+            case Connected():
+                # No initial WebSocket snapshot is assumed. Reconcile on every connection.
+                try:
+                    snapshot = await client.get_snapshot()
+                except (ApiError, CloudConnectionError, ProtocolError) as error:
+                    print("Snapshot failed, live updates continue:", error)
+                    continue
+                for status in snapshot.statuses.values():
+                    store.update(status)
+                for identity, error in snapshot.errors.items():
+                    print(identity.serial_number, "could not be read:", error)
+            case Disconnected(retry_after=seconds):
+                print("Reconnecting in", seconds, "seconds")
+            case CloudEvent(status=status) if status is not None:
+                if store.update(status):
+                    print(status.identity, status.virtual_temperature("core"))
 ```
 
-Use one `events()` iterator per client. It starts no hidden tasks. Transient network
-and server failures use exponential backoff with jitter; HTTP 429 respects
-`Retry-After`. HTTP 401 retries once after refreshing credentials. Authentication,
-permission and malformed-protocol errors propagate to the caller. Active sockets
-are rotated before the ID token expires. `reconnect=False` disables network retries.
+Server messages are always `CloudEvent`, whatever their type. `Connected` and
+`Disconnected` come only from the client. REST failures in your loop are yours to
+handle, as above: the stream's retries cover only its own connection. After a failed
+snapshot, schedule another rather than waiting for the next connection.
+
+`get_snapshot()` reads every linked device and reports the ones that fail in
+`snapshot.errors`. It raises only when the account itself can't be read, when sign-in
+is required, or when the client closes.
+
+Use one `events()` iterator per client. It starts no hidden tasks. Network, server and
+rate-limit failures use exponential backoff with jitter, starting afresh once a
+connection has lasted a minute; HTTP 429 respects `Retry-After`. A handshake rejected
+with HTTP 401 or 403 is retried once after refreshing credentials. Authentication,
+permission and other HTTP errors propagate to the caller. Unreadable messages are
+logged and skipped. Active sockets are rotated before the ID token expires.
+`reconnect=False` raises on the first interruption, and ends the iterator at rotation.
 
 Wrap the iterator in `aclosing` when breaking early. Cancellation or `client.close()`
-also closes the active socket. Closing the client wakes a pending reconnect wait.
+also closes the active socket. Closing the client ends the iterator, waking a pending
+reconnect wait or interrupting a handshake.
 
 ## Freshness and state
 
@@ -102,19 +130,41 @@ snapshot about four weeks old. `DeviceStatus.sampled_at` comes from
 `collected_timestamp`; `published_at` is the later cloud timestamp. Neither is
 replaced by local receipt time. Missing sample times are treated as not fresh.
 
-`status.is_fresh()` defaults to 30 seconds and allows five seconds of future clock
-skew. Supply a different `timedelta` if appropriate for your uploader. `DeviceStore`
-rejects older samples, preventing a late REST response from overwriting a newer live
-message. Consumers own availability timers so a silent device can become unavailable
-even when no event arrives. A connected socket does not make every linked device online.
+`status.is_fresh()` defaults to 30 seconds. Sample times come from whichever device
+uploaded the reading, so up to one minute of future clock skew is tolerated; pass
+`max_age` and `clock_skew` to suit your uploaders. An unusable sample time is treated
+as missing, without losing the reading. `DeviceStore` rejects older samples, preventing
+a late REST response from overwriting a newer live message. A sample from too far in
+the future neither blocks nor replaces believable ones. Use `DeviceStore.remove` for
+unlinked devices, but only when `account.skipped_associations` is 0. Consumers own
+availability timers so a silent device can become unavailable even when no event
+arrives. A connected socket does not make every linked device online.
 
 Temperatures are Celsius. `sample_period_ms` is milliseconds. Virtual selectors
 such as `T1` refer to positions in the eight-temperature tuple. Prediction state,
 mode, type, battery state and SafeCook values are strings, with unfamiliar values
-preserved. Inactive predictions and the invalid `131071` countdown value produce
-`remaining_seconds=None`. The client does not locally calculate food safety or
-decrement countdowns. All raw JSON mappings are detached and recursively immutable;
-unknown fields remain accessible in `raw` or event `data`.
+preserved. The low battery value observed is `LOW_BATTERY`.
+
+`prediction.remaining_seconds` follows `combustion_ble`: it is set only while
+`PREDICTING`, 0 for `REMOVAL_PREDICTION_DONE`, and otherwise `None`. The client does
+not decrement countdowns.
+
+`food_safe_data` is the SafeCook program and `food_safe_status` its progress. Either is
+`None` when absent, null or unusable, as is `food_safe_data.completion_criteria`. The
+client never substitutes zeros, calculates food safety or infers a safety state.
+
+A probe with SafeCook turned off still reports a program, and progress as `NOT_SAFE`. Check
+`food_safe_data.program_set` before using either.
+
+Models are immutable and hashable, and keep unknown fields in `raw`. `as_dict()` returns
+plain JSON-compatible data. It includes account and device identifiers, so redact it
+before sharing.
+
+## Device identity
+
+`DeviceIdentity` is the product type plus serial number. Probe serials are 8 uppercase
+hex digits, the same as `combustion_ble`'s `Probe.serial_number_string`. Convert with
+`DeviceIdentity.probe(probe.serial_number)` and `identity.probe_serial`.
 
 ## Home Assistant integration
 
@@ -133,9 +183,13 @@ await client.resume(saved_refresh_token)
 
 `persist_session(tokens)` is a synchronous callback called whenever credentials are
 issued or rotated. Persist `tokens.refresh_token` using the consumer's credential
-storage. Never log this object or put credentials in diagnostic reports. The token
-dataclass hides all fields from `repr`, and exceptions exclude URLs and server bodies.
-Do not enable HTTP wire tracing on authenticated requests.
+storage. Exceptions it raises are logged by type and traceback, without their text, and
+don't end the session. An `async` function is refused with `TypeError`; start a task from
+a synchronous one instead. Never log the
+`tokens` object or put credentials in diagnostic reports. The token dataclass hides all fields
+from `repr`, and exceptions exclude URLs and server bodies. The library logs under
+`combustion_cloud` without identifiers, URLs or payloads. Do not enable HTTP wire
+tracing on authenticated requests.
 
 The client never changes default headers or closes an injected session. It closes
 a session it created itself. Explicit `close()` is idempotent; a closed client cannot
@@ -145,16 +199,20 @@ be reused. A client instance represents one account.
 
 - `login(email, password)` / `resume(refresh_token)` / `refresh()` return `AuthTokens`.
 - `get_account()` returns current linked `DeviceIdentity` values and preferences.
-- `get_status(serial_number)` returns an immutable `DeviceStatus`.
-- `get_preferences(serial_number)` returns immutable device metadata/preferences.
+- `get_snapshot()` returns a `Snapshot` of the account and every linked device's status.
+- `get_status(device)` returns an immutable `DeviceStatus` for an identity or serial.
+- `get_preferences(device)` returns immutable device metadata/preferences.
 - `get_sessions(page=1, page_size=20)` returns one `SessionPage` of cook metadata.
-- `events(reconnect=True)` yields `CloudEvent` values and connection lifecycle events.
+- `events(reconnect=True)` yields `CloudEvent`, `Connected` and `Disconnected` values.
 - `close()` releases resources owned by the client.
 
 Exceptions derive from `CombustionCloudError`: `AuthenticationError`,
-`ConnectionError`, `ProtocolError`, `ApiError`, `PermissionDeniedError`,
-`RateLimitError` and `ClientClosedError`. `ApiError.status` exposes the HTTP status;
-`RateLimitError.retry_after` exposes seconds when supplied by the server.
+`CloudConnectionError`, `ProtocolError`, `ApiError`, `PermissionDeniedError`,
+`RateLimitError` and `ClientClosedError`. `ApiError.status` exposes the HTTP status and
+`ApiError.code` an authentication service code such as `API_KEY_INVALID`;
+`RateLimitError.retry_after` exposes seconds when supplied by the server. Only
+`AuthenticationError` means the user has to sign in again. A revoked session is
+remembered, so later calls fail without contacting the service until then.
 
 ## Development
 

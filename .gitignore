@@ -15,3 +15,5 @@ dist/
 *credentials*.json
 *tokens*.json
 .DS_Store
+RELEASE_NOTES.md
+check-results/

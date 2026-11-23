@@ -10,7 +10,7 @@ from aiohttp import web
 import combustion_cloud.auth as auth_module
 import combustion_cloud.client as client_module
 
-SERIAL = "FAKE0001"
+SERIAL = "C0FFEE01"
 UID = "synthetic-account"
 ACCESS = "synthetic-secret-access"
 REFRESH = "synthetic-secret-refresh"
@@ -41,8 +41,21 @@ def status_data():
             "mode": "INTEGRATED",
             "product_type": "POULTRY",
             "serving": "IMMEDIATELY",
+            "completion_criteria": {
+                "select_thresh_ref_temp": 73.9,
+                "z_value": 5.5,
+                "ref_temp": 70,
+                "dvalue_at_rt": 0.5,
+                "target_log_reduction": 7,
+            },
+            "future_program_field": "kept",
         },
-        "food_safe_status": {"state": "NOT_SAFE", "log_reduction": 0},
+        "food_safe_status": {
+            "state": "NOT_SAFE",
+            "log_reduction": 0,
+            "seconds_above_threshold": 0,
+            "sequence_number": 42,
+        },
         "future_field": {"samples": [1, 2]},
     }
 
@@ -55,6 +68,10 @@ class Service:
         self.reject_access = False
         self.reject_all = False
         self.auth_status = 200
+        self.auth_error = None
+        self.associations = [{"serial_number": SERIAL, "type": "PROBE"}]
+        self.device_statuses = {}
+        self.ws_gate = None
         self.api_status = 200
         self.refresh_statuses = []
         self.ws_statuses = []
@@ -91,7 +108,9 @@ class Service:
                 "returnSecureToken": True,
             }
             self.key = request.query["key"]
-            return web.json_response(self.credentials(False), status=self.auth_status)
+            return web.json_response(
+                self.auth_error or self.credentials(False), status=self.auth_status
+            )
         if request.path == "/token":
             body = await request.post()
             assert body["grant_type"] == "refresh_token"
@@ -99,7 +118,8 @@ class Service:
             await asyncio.sleep(0.01)  # Make concurrent-refresh races observable.
             self.refreshes += 1
             code = self.refresh_statuses.pop(0) if self.refresh_statuses else 200
-            return web.json_response(self.credentials(True), status=code)
+            body = self.credentials(True) if code == 200 else self.auth_error or {}
+            return web.json_response(body, status=code)
         if request.path == "/ws":
             if self.ws_statuses:
                 code = self.ws_statuses.pop(0)
@@ -108,6 +128,8 @@ class Service:
                         {"message": str(request.url)}, status=code, headers={"Retry-After": "2"}
                     )
             assert request.query["token"] == f"{ACCESS}-{self.refreshes}"
+            if self.ws_gate is not None:
+                await self.ws_gate.wait()
             socket = web.WebSocketResponse()
             await socket.prepare(request)
             self.sockets.append(socket)
@@ -115,12 +137,18 @@ class Service:
             if behavior == "close":
                 await socket.close()
                 return socket
+            if isinstance(behavior, list):
+                for frame in behavior:
+                    await socket.send_json(frame)
+                behavior = "status"
             if behavior == "invalid":
                 await socket.send_str("not-json")
-            elif behavior == "unknown":
-                await socket.send_json({"type": "future_update", "data": {"future": 1}})
-            elif behavior == "binary":
+                behavior = "status"
+            if behavior == "binary":
                 await socket.send_bytes(b"unsupported")
+                behavior = "status"
+            if behavior == "unknown":
+                await socket.send_json({"type": "future_update", "data": {"future": 1}})
             else:
                 await socket.send_json(
                     {
@@ -148,12 +176,15 @@ class Service:
             return web.json_response(
                 {
                     "uid": UID,
-                    "associations": [{"serial_number": SERIAL, "type": "PROBE"}],
+                    "associations": self.associations,
                     "unassociations": [{"serial_number": "REMOVED", "type": "PROBE"}],
                 }
             )
         if request.path.endswith("/status"):
-            return web.json_response(deepcopy(self.status))
+            override = self.device_statuses.get(request.path.split("/")[-2])
+            if isinstance(override, int):
+                return web.json_response({"message": bearer}, status=override)
+            return web.json_response(override or deepcopy(self.status))
         if request.path.endswith("/preferences"):
             return web.json_response(
                 {"serial_number": SERIAL, "preferences": {"name": "Synthetic probe"}}

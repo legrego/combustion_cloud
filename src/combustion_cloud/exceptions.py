@@ -9,8 +9,11 @@ class AuthenticationError(CombustionCloudError):
     """Credentials are missing, invalid, expired or revoked; sign-in is required."""
 
 
-class ConnectionError(CombustionCloudError):
-    """The service could not be reached or the connection was interrupted."""
+class CloudConnectionError(CombustionCloudError):
+    """The service could not be reached or the connection was interrupted.
+
+    Deliberately not named ``ConnectionError``: importing it must not shadow the builtin.
+    """
 
 
 class ProtocolError(CombustionCloudError):
@@ -18,15 +21,21 @@ class ProtocolError(CombustionCloudError):
 
 
 class ClientClosedError(CombustionCloudError):
-    """An operation was attempted after closing the client."""
+    """An operation was attempted on, or interrupted by, a closed client."""
 
 
 class ApiError(CombustionCloudError):
-    """An HTTP error with a status code but no potentially sensitive server text."""
+    """An HTTP error with a status code but no potentially sensitive server text.
 
-    def __init__(self, status: int) -> None:
+    ``code`` is a machine-readable identifier such as ``API_KEY_INVALID``, when the
+    authentication service supplied one.
+    """
+
+    def __init__(self, status: int, code: str | None = None) -> None:
         self.status = status
-        super().__init__(f"Cloud service returned HTTP {status}")
+        self.code = code
+        detail = f" ({code})" if code else ""
+        super().__init__(f"Cloud service returned HTTP {status}{detail}")
 
 
 class PermissionDeniedError(ApiError):
@@ -36,6 +45,12 @@ class PermissionDeniedError(ApiError):
 class RateLimitError(ApiError):
     """The caller should wait before retrying; retry_after is seconds, if provided."""
 
-    def __init__(self, retry_after: float | None = None) -> None:
+    def __init__(
+        self,
+        retry_after: float | None = None,
+        *,
+        status: int = 429,
+        code: str | None = None,
+    ) -> None:
         self.retry_after = retry_after
-        super().__init__(429)
+        super().__init__(status, code)

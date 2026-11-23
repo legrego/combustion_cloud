@@ -1,0 +1,85 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to create or reuse (for example v0.1.0)
+        required: true
+        type: string
+      publish:
+        description: Publish to PyPI and GitHub (off means dry run)
+        default: false
+        type: boolean
+concurrency:
+  group: release
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  validate:
+    uses: ./.github/workflows/validate.yml
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # Existing tags are checked.
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - run: python -m pip install -e '.[dev]'
+      - run: python scripts/validate_release.py "$RELEASE_TAG"
+      - run: python -m build
+      - run: |
+          python scripts/validate_release.py "$RELEASE_TAG" --dist dist
+          twine check --strict dist/*
+          cat RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package
+          path: dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: RELEASE_NOTES.md
+  publish:
+    if: inputs.publish
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/combustion_cloud/
+    permissions:
+      id-token: write  # Exchanged for a short-lived PyPI token; no secret is stored.
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: package
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+      - run: >-
+          gh release create "$RELEASE_TAG" dist/* --target "$GITHUB_SHA"
+          --title "$RELEASE_TAG" --notes-file RELEASE_NOTES.md

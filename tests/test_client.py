@@ -15,10 +15,12 @@ from combustion_cloud import (
     ApiError,
     AuthenticationError,
     ClientClosedError,
+    CloudConnectionError,
+    CloudEvent,
     CombustionCloudClient,
-    ConnectionError,
+    Connected,
+    Disconnected,
     PermissionDeniedError,
-    ProtocolError,
     RateLimitError,
 )
 
@@ -77,7 +79,10 @@ async def test_expiring_token_is_renewed_proactively(service):
 
 
 async def test_rejected_credentials_do_not_leak_responses_or_loop(service):
-    service.auth_status = 400  # Body deliberately includes synthetic tokens.
+    service.auth_status = 400
+    service.auth_error = {
+        "error": {"message": "INVALID_LOGIN_CREDENTIALS", "echo": ACCESS},
+    }
     async with CombustionCloudClient() as client:
         with pytest.raises(AuthenticationError) as caught:
             await login(client)
@@ -157,7 +162,7 @@ async def test_live_stream_and_snapshot_headers_and_explicit_generator_close(ser
     async with CombustionCloudClient() as client:
         await login(client)
         async with aclosing(client.events()) as events:
-            assert (await anext(events)).type == "connected"
+            assert isinstance(await anext(events), Connected)
             event = await anext(events)
             assert event.status.identity.serial_number == SERIAL
             await client.get_status(SERIAL)
@@ -177,8 +182,8 @@ async def test_stream_reconnects_after_unexpected_close(service, monkeypatch):
         wait = AsyncMock()
         monkeypatch.setattr(client, "_wait", wait)
         async with aclosing(client.events()) as events:
-            kinds = [(await anext(events)).type for _ in range(4)]
-            assert kinds == ["connected", "disconnected", "connected", "probe_status_update"]
+            kinds = [type(await anext(events)) for _ in range(4)]
+            assert kinds == [Connected, Disconnected, Connected, CloudEvent]
         wait.assert_awaited_once()
         assert service.refreshes == 0
 
@@ -191,9 +196,9 @@ async def test_retry_after_is_respected_in_stream(service, monkeypatch):
         monkeypatch.setattr(client, "_wait", wait)
         async with aclosing(client.events()) as events:
             event = await anext(events)
-            assert event.type == "disconnected"
-            assert event.data["retry_after"] >= 2
-            assert (await anext(events)).type == "connected"
+            assert isinstance(event, Disconnected)
+            assert event.retry_after >= 2
+            assert isinstance(await anext(events), Connected)
         assert wait.await_args.args[0] >= 2
 
 
@@ -202,7 +207,7 @@ async def test_401_websocket_handshake_refreshes_once(service):
     async with CombustionCloudClient() as client:
         await login(client)
         async with aclosing(client.events()) as events:
-            assert (await anext(events)).type == "connected"
+            assert isinstance(await anext(events), Connected)
             assert (await anext(events)).status is not None
         assert service.refreshes == 1
 
@@ -216,22 +221,23 @@ async def test_persistent_ws_401_and_permission_errors_propagate(service):
                 await anext(events)
             assert ACCESS not in str(caught.value)
         assert service.refreshes == 1
-        service.ws_statuses = [403]
+        service.ws_statuses = [403, 403]
         async with aclosing(client.events()) as events:
             with pytest.raises(PermissionDeniedError):
                 await anext(events)
+        assert service.refreshes == 2
 
 
 @pytest.mark.parametrize("behavior", ["invalid", "binary"])
-async def test_malformed_stream_fails_safely(service, behavior):
+async def test_malformed_messages_are_skipped(service, behavior, caplog):
     service.ws_behaviors = [behavior]
     async with CombustionCloudClient() as client:
         await login(client)
         async with aclosing(client.events()) as events:
             await anext(events)
-            with pytest.raises(ProtocolError):
-                await anext(events)
+            assert (await anext(events)).status is not None
         assert client._socket is None
+    assert [r.levelname for r in caplog.records if "Unreadable" in r.message] == ["WARNING"]
 
 
 async def test_unknown_stream_events_are_preserved(service):
@@ -251,7 +257,7 @@ async def test_close_wakes_backoff(service):
     await login(client)
     async with aclosing(client.events()) as events:
         await anext(events)
-        assert (await anext(events)).type == "disconnected"
+        assert isinstance(await anext(events), Disconnected)
         task = asyncio.create_task(anext(events, None))
         await asyncio.sleep(0)
         await client.close()
@@ -266,7 +272,7 @@ async def test_cancelled_consumer_cleans_up_socket(service):
         async def consume():
             async with aclosing(client.events()) as events:
                 async for event in events:
-                    if event.status is not None:
+                    if isinstance(event, CloudEvent) and event.status is not None:
                         ready.set()
 
         task = asyncio.create_task(consume())
@@ -284,7 +290,7 @@ async def test_reconnect_false_propagates_disconnect(service):
         await login(client)
         async with aclosing(client.events(reconnect=False)) as events:
             await anext(events)
-            with pytest.raises(ConnectionError):
+            with pytest.raises(CloudConnectionError):
                 await anext(events)
 
 
@@ -306,7 +312,7 @@ async def test_token_rotation_reconnects_before_expiry(service, monkeypatch):
                     return result
 
             monkeypatch.setattr(client_module, "datetime", Clock)
-            assert (await anext(events)).type == "connected"
+            assert isinstance(await anext(events), Connected)
             assert service.refreshes == 1
             assert (await anext(events)).status is not None
 
@@ -318,6 +324,6 @@ async def test_refresh_network_failure_is_retried_by_stream(service, monkeypatch
         service.refresh_statuses = [503, 200]
         monkeypatch.setattr(client, "_wait", AsyncMock())
         async with aclosing(client.events()) as events:
-            assert (await anext(events)).type == "disconnected"
-            assert (await anext(events)).type == "connected"
+            assert isinstance(await anext(events), Disconnected)
+            assert isinstance(await anext(events), Connected)
         assert service.refreshes == 2

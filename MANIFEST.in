@@ -1,4 +1,5 @@
-include CHANGELOG.md
+include CHANGELOG.md RELEASE_PROCESS.md
 recursive-include docs *.md
 recursive-include examples *.py
+recursive-include scripts *.py
 recursive-include tests *.py

@@ -11,8 +11,8 @@ import combustion_cloud.transport as transport_module
 from combustion_cloud import (
     AuthenticationError,
     ClientClosedError,
+    CloudConnectionError,
     CombustionCloudClient,
-    ConnectionError,
     ProtocolError,
 )
 
@@ -66,7 +66,7 @@ async def test_low_level_http_errors_are_not_exposed(service):
             "request",
             side_effect=aiohttp.ClientError("token=private-secret"),
         ):
-            with pytest.raises(ConnectionError) as caught:
+            with pytest.raises(CloudConnectionError) as caught:
                 await client.get_account()
         assert "private-secret" not in str(caught.value)
         assert caught.value.__suppress_context__
