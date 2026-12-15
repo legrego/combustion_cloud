@@ -136,6 +136,29 @@ async def test_skipped_alarm_steps_are_inconclusive(monkeypatch, tmp_path, statu
     assert saved["alarm_phases"] == {}
 
 
+@pytest.mark.parametrize("entry", [None, [], "set"])
+@pytest.mark.parametrize("alarm_key", live_check.ALARM_KEYS)
+async def test_alarm_check_reports_unreadable_entries(
+    monkeypatch, tmp_path, status_data, alarm_key, entry
+):
+    status_data["high_alarm_statuses"]["virtual_core"] = dict(UNSET)
+    status_data[alarm_key]["virtual_core"] = entry
+    client = FakeClient(status_data)
+    _, saved = await run_alarm_check(monkeypatch, tmp_path, client, [status_data] * 4)
+
+    check = next(
+        check
+        for check in saved["checks"]
+        if check["name"] == "The library reads every reported alarm"
+    )
+    assert check["result"] == "FAIL"
+    assert check["unreadable"] == [f"{alarm_key} virtual_core"]
+    for source in ("live", "stored"):
+        observation = live_check.latest(saved["alarm_phases"]["set"][0], source)
+        assert observation["alarms"][alarm_key]["others"]["virtual_core"] == entry
+        assert f"{alarm_key.split('_')[0]} virtual_core: unreadable" in observation["reported_as"]
+
+
 @pytest.mark.parametrize(
     "reading,alarm,expected",
     [(30, 24, "above"), (20, 24, "below"), (24, 24, "equal"), (None, 24, "unknown")]

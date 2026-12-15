@@ -636,6 +636,9 @@ def observe_alarms(status: DeviceStatus, source: str) -> dict[str, Any]:
             },
         }
         for sensor, entry in notable.items():
+            if not isinstance(entry, dict):
+                summary.append(f"{name.split('_')[0]} {sensor}: unreadable")
+                continue
             flags = [flag for flag in ("set", "tripped", "alarming") if entry.get(flag) is True]
             summary.append(f"{name.split('_')[0]} {sensor}: {'+'.join(flags) or 'not set'}")
     return {
