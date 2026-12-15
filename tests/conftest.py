@@ -36,6 +36,8 @@ def status_data():
         "prediction_type": "NONE",
         "raw_prediction_seconds": 131071,
         "set_point_temperature": 60,
+        "heat_start_temperature": 20,
+        "estimated_core_c": 21.5,
         "battery_status": "OK",
         "food_safe_data": {
             "mode": "INTEGRATED",
@@ -56,7 +58,30 @@ def status_data():
             "seconds_above_threshold": 0,
             "sequence_number": 42,
         },
+        "high_alarm_statuses": alarms(virtual_core=54.4),
+        "low_alarm_statuses": alarms(),
         "future_field": {"samples": [1, 2]},
+    }
+
+
+ALARM_SENSORS = (
+    *(f"t{number}" for number in range(1, 9)),
+    "virtual_core",
+    "virtual_surface",
+    "virtual_ambient",
+)
+
+
+def alarms(**set_temperatures):
+    """Alarm statuses for every probe sensor, as the cloud reports them; unset ones read 0."""
+    return {
+        sensor: {
+            "set": sensor in set_temperatures,
+            "tripped": False,
+            "alarming": False,
+            "temperature": set_temperatures.get(sensor, 0),
+        }
+        for sensor in ALARM_SENSORS
     }
 
 

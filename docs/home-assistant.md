@@ -56,6 +56,10 @@ do not replace newer local measurements with delayed cloud snapshots.
 SafeCook data is reported even when SafeCook is off, with a state of `NOT_SAFE`. Treat
 SafeCook entities as having no value unless `food_safe_data.program_set` is true.
 
+Probe alarms are reported for every sensor, set or not. Treat an alarm entity as having
+no value unless `set` is true, and use `alarming` for whether it is sounding. Changing or
+silencing an alarm still needs the Combustion app or Bluetooth.
+
 Commands such as cooking targets, SafeCook configuration and alarm control must
 still require an appropriate live Bluetooth route. Cloud availability must not make
 Bluetooth-only controls appear available. A disconnected cloud stream need not make

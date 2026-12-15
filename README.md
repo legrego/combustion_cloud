@@ -150,12 +150,27 @@ preserved. The low battery value observed is `LOW_BATTERY`.
 `PREDICTING`, 0 for `REMOVAL_PREDICTION_DONE`, and otherwise `None`. The client does
 not decrement countdowns.
 
+`prediction.estimated_core_temperature` and `prediction.heat_start_temperature` are
+reported as they are. `prediction.percent_through_cook` is calculated from them and the
+setpoint as `combustion_ble` calculates it: 0–100, only in a removal mode with a setpoint
+above the start temperature, and otherwise `None`. It measures temperature, not time.
+
 `food_safe_data` is the SafeCook program and `food_safe_status` its progress. Either is
 `None` when absent, null or unusable, as is `food_safe_data.completion_criteria`. The
 client never substitutes zeros, calculates food safety or infers a safety state.
 
 A probe with SafeCook turned off still reports a program, and progress as `NOT_SAFE`. Check
 `food_safe_data.program_set` before using either.
+
+`high_alarms` and `low_alarms` map sensor names to `AlarmStatus` values with `set`,
+`tripped`, `alarming` and a Celsius `temperature`. Probes report every sensor: `t1` to
+`t8`, `virtual_core`, `virtual_surface` and `virtual_ambient`. Alarms that are not set,
+including ones turned off, are reported with every flag false and a temperature of 0, so
+check `set` first.
+`tripped` means the reading is past the alarm temperature and `alarming` that it is
+sounding. Silencing clears only `alarming`; both clear once the reading moves back.
+Unusable entries are left out. `session_id`
+identifies the cook a sample belongs to.
 
 Models are immutable and hashable, and keep unknown fields in `raw`. `as_dict()` returns
 plain JSON-compatible data. It includes account and device identifiers, so redact it

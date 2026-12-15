@@ -68,6 +68,12 @@ read initial snapshots and reconcile again after a reconnect.
   This must not become a 36-hour countdown. The app's state names match
   `combustion_ble`'s, so countdowns use its rules. An actual active cooking prediction
   still needs live validation.
+- Probe statuses also contain numeric `estimated_core_c` and `heat_start_temperature`.
+  A read-only check on 2026-11-23 found both in every stored and live probe status, but
+  recorded only their types, and no prediction was active. They are read as Celsius,
+  like the other temperatures and as `combustion_ble` reports them. Their values during
+  a cook still need live validation. Percent through cook is not reported: it is
+  calculated from these and `set_point_temperature` as `combustion_ble` calculates it.
 - Unknown enum strings and fields must survive parsing. Frozen raw mappings retain
   data that the typed convenience properties do not yet interpret.
 
@@ -101,6 +107,54 @@ program, since real Simplified programs have null criteria too.
 Over Bluetooth, off also has a 0 °C threshold. The cloud omits Simplified thresholds, so
 a Simplified program with the Default product, if the app allows one, could not be told
 apart from off. That has not been tested.
+
+## Alarms and sessions
+
+The 2026-11-23 check found these in every stored and live probe status, recording
+types only. No alarm was set, tripped or sounding during it.
+
+| Key | Type |
+| --- | --- |
+| `high_alarm_statuses`, `low_alarm_statuses` | object keyed by `t1`–`t8`, `virtual_core`, `virtual_surface`, `virtual_ambient` |
+| each alarm: `set`, `tripped`, `alarming` | boolean |
+| each alarm: `temperature` | number |
+| `session_id` | number |
+
+The flags match `combustion_ble`'s Gauge `AlarmStatus`, which decodes them from Bluetooth
+advertisements; `combustion_ble` does not report probe alarms.
+
+On 2026-12-15, `scripts/live_check.py --only alarms` followed core alarms on one probe
+(firmware v2.4.1): a high alarm at 25.6 and a low alarm at 21.1. The report records whether
+each reading was above or below its alarm, not the reading itself.
+
+| Step | Core reading | High alarm | Low alarm |
+| --- | --- | --- | --- |
+| Set | below both | set | set, tripped, alarming |
+| Warmed by hand | above both | set, tripped, alarming | set |
+| Silenced in the app, still warm | above both | set, tripped | set |
+| Put down, alarms left set | between | set | set |
+| A few minutes later, cooled | below both | set | set, tripped |
+| Both alarms turned off in the app | below both | not set, temperature 0 | not set, temperature 0 |
+
+- `tripped` was true exactly when the reading was past the alarm: above a high alarm,
+  below a low one. Silencing cleared `alarming` but not `tripped`.
+- Both flags cleared on their own once the reading moved back: the low alarm stopped
+  sounding when the probe was warmed, without being silenced. An alarm stays set, and the
+  app keeps showing it, until it is turned off.
+- Alarm temperatures are Celsius, like the readings they tripped against. 25.6 and 21.1
+  are also 78 °F and 70 °F rounded to 0.1 °C.
+- The cooled low alarm tripped again without sounding, although it had stopped on its own
+  the first time. Whether it was silenced in between is not known. `tripped` doesn't
+  imply `alarming`.
+- Alarms that aren't set have every flag false and a temperature of 0, including alarms
+  just turned off: their temperature isn't kept. That was true of all 22 alarms on two
+  probes before the check, the other 20 during it, and all 22 once both were turned off.
+- Live events and the stored status agreed in every step.
+
+The last two rows come from a second run of the check, which turned the alarms off. In each
+run, every step was a single report for its whole 45 seconds: every change happened between
+captures. How soon flags change, and whether there is hysteresis, are still unknown. Gauge
+and Engine alarm payloads have not been seen.
 
 ## Unverified or excluded
 
