@@ -14,6 +14,7 @@ from .exceptions import (
 )
 from .models import (
     Account,
+    AlarmStatus,
     CloudEvent,
     CompletionCriteria,
     Connected,
@@ -32,6 +33,7 @@ from .models import (
 
 __all__ = [
     "Account",
+    "AlarmStatus",
     "ApiError",
     "AuthTokens",
     "AuthenticationError",

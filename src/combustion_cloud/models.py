@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Any, TypeAlias
 
 from .exceptions import CombustionCloudError, ProtocolError
-from .frozen import freeze, thaw
+from .frozen import FrozenDict, freeze, thaw
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -180,7 +180,10 @@ class Account(_Model):
 
 @dataclass(frozen=True, slots=True)
 class Prediction(_Model):
-    """Reported cooking state; no local countdown is invented for inactive predictions."""
+    """Reported cooking state; no local countdown is invented for inactive predictions.
+
+    Temperatures are Celsius, as the probe reported them when the sample was taken.
+    """
 
     state: str | None
     mode: str | None
@@ -189,6 +192,15 @@ class Prediction(_Model):
     remaining_seconds: int | None
     """Seconds remaining when the sample was taken, following ``combustion_ble``: only while
     ``PREDICTING``, 0 once removal is done, and otherwise ``None``."""
+    heat_start_temperature: float | None = None
+    """Core temperature from which the prediction measures progress."""
+    estimated_core_temperature: float | None = None
+    """The probe's estimate of the true core temperature (``estimated_core_c``), which can
+    differ from the virtual core sensor's reading."""
+    percent_through_cook: int | None = None
+    """Progress from :attr:`heat_start_temperature` to :attr:`setpoint`, 0–100, following
+    ``combustion_ble``: set only in a removal mode while the setpoint is above the start.
+    It measures temperature, not elapsed time."""
 
     @classmethod
     def from_data(cls, data: Mapping[str, Any]) -> Prediction:
@@ -196,15 +208,25 @@ class Prediction(_Model):
         state = _string(data.get("prediction_state"))
         mode = _string(data.get("prediction_mode"))
         kind = _string(data.get("prediction_type"))
+        setpoint = _number(data.get("set_point_temperature"))
+        start = _number(data.get("heat_start_temperature"))
+        core = _number(data.get("estimated_core_c"))
+        active = mode in ("TIME_TO_REMOVAL", "REMOVAL_AND_RESTING")
         seconds: int | None = None
-        if mode in ("TIME_TO_REMOVAL", "REMOVAL_AND_RESTING") and kind in ("REMOVAL", "RESTING"):
+        if active and kind in ("REMOVAL", "RESTING"):
             if state == "PREDICTING":
                 raw = _number(data.get("raw_prediction_seconds"))
                 if raw is not None and 0 <= raw < _INVALID_PREDICTION_SECONDS:
                     seconds = int(raw)
             elif state == "REMOVAL_PREDICTION_DONE":
                 seconds = 0
-        return cls(state, mode, kind, _number(data.get("set_point_temperature")), seconds)
+        progress: int | None = None
+        if active and setpoint is not None and start is not None and core is not None:
+            if setpoint > start:
+                ratio = 100 * (core - start) / (setpoint - start)
+                if math.isfinite(ratio):  # Extreme values can overflow.
+                    progress = max(0, min(100, int(ratio)))
+        return cls(state, mode, kind, setpoint, seconds, start, core, progress)
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,6 +342,56 @@ class FoodSafeStatus(_Model):
 
 
 @dataclass(frozen=True, slots=True)
+class AlarmStatus(_Model):
+    """A reported high or low temperature alarm, like ``combustion_ble``'s ``AlarmStatus``.
+
+    Alarms that are not set are reported too, with every flag false and a temperature of 0;
+    turning an alarm off doesn't keep its temperature. Check :attr:`set` before using the
+    rest.
+    """
+
+    set: bool
+    """Whether the alarm is turned on."""
+    tripped: bool
+    """Whether the reading is past the alarm temperature: above it for a high alarm, below it
+    for a low one. Silencing the alarm doesn't clear it; the reading moving back does."""
+    alarming: bool
+    """Whether the alarm is sounding. It stops when silenced in the app, or on its own once the
+    reading moves back."""
+    temperature: float | None
+    """Alarm temperature in Celsius; ``None`` when unusable."""
+    raw: Mapping[str, Any] = field(repr=False)
+
+    @classmethod
+    def from_data(cls, data: Any) -> AlarmStatus | None:
+        """Read a reported alarm; ``None`` when it isn't an object with its three flags."""
+        if isinstance(data, Mapping):
+            is_set, tripped, alarming = data.get("set"), data.get("tripped"), data.get("alarming")
+            if (
+                isinstance(is_set, bool)
+                and isinstance(tripped, bool)
+                and isinstance(alarming, bool)
+            ):
+                temperature = _number(data.get("temperature"))
+                return cls(is_set, tripped, alarming, temperature, freeze(data))
+        _LOGGER.debug("Ignoring an unusable alarm status")
+        return None
+
+
+_NO_ALARMS: Mapping[str, AlarmStatus] = FrozenDict({})
+
+
+def _alarms(data: Any, name: str) -> Mapping[str, AlarmStatus]:
+    """Read alarms by sensor name, leaving out unusable ones."""
+    if not isinstance(data, Mapping):
+        if data is not None:
+            _LOGGER.debug("Ignoring unusable %s", name)
+        return _NO_ALARMS
+    alarms = {sensor: AlarmStatus.from_data(item) for sensor, item in data.items()}
+    return FrozenDict({sensor: alarm for sensor, alarm in alarms.items() if alarm is not None})
+
+
+@dataclass(frozen=True, slots=True)
 class DeviceStatus(_Model):
     """Device snapshot. A successful HTTP request alone does not imply freshness."""
 
@@ -338,6 +410,13 @@ class DeviceStatus(_Model):
     food_safe_data: FoodSafeData | None
     food_safe_status: FoodSafeStatus | None
     raw: Mapping[str, Any] = field(repr=False)
+    session_id: int | None = None
+    """The cook session the sample belongs to."""
+    high_alarms: Mapping[str, AlarmStatus] = _NO_ALARMS
+    """High temperature alarms by sensor, as the payload names them: ``t1`` to ``t8``,
+    ``virtual_core``, ``virtual_surface`` and ``virtual_ambient`` for probes."""
+    low_alarms: Mapping[str, AlarmStatus] = _NO_ALARMS
+    """Low temperature alarms, named as in :attr:`high_alarms`."""
 
     @classmethod
     def from_data(
@@ -370,6 +449,9 @@ class DeviceStatus(_Model):
             FoodSafeData.from_data(data.get("food_safe_data")),
             FoodSafeStatus.from_data(data.get("food_safe_status")),
             freeze(data),
+            _integer(data.get("session_id")),
+            _alarms(data.get("high_alarm_statuses"), "high_alarm_statuses"),
+            _alarms(data.get("low_alarm_statuses"), "low_alarm_statuses"),
         )
 
     def virtual_temperature(self, sensor: str) -> float | None:

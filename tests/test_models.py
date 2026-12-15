@@ -3,13 +3,14 @@
 import json
 import pickle
 from copy import copy, deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from combustion_cloud import (
     Account,
+    AlarmStatus,
     CloudEvent,
     DeviceIdentity,
     DeviceStatus,
@@ -30,7 +31,93 @@ def test_probe_status_semantics(status_data):
     assert status.virtual_temperature("ambient") == 28
     assert status.sample_period_ms == 5000
     assert status.prediction.remaining_seconds is None
+    assert status.prediction.heat_start_temperature == 20
+    assert status.prediction.estimated_core_temperature == 21.5
+    assert status.prediction.percent_through_cook == 3
+    assert status.session_id == 123
     assert status.is_fresh()
+
+
+SENSORS = (*(f"t{n}" for n in range(1, 9)), "virtual_core", "virtual_surface", "virtual_ambient")
+
+
+def test_probe_alarms(status_data):
+    status = DeviceStatus.from_data(status_data)
+    assert set(status.high_alarms) == set(status.low_alarms) == set(SENSORS)
+    core = status.high_alarms["virtual_core"]
+    assert (core.set, core.tripped, core.alarming, core.temperature) == (True, False, False, 54.4)
+    assert core.raw == status_data["high_alarm_statuses"]["virtual_core"]
+    assert not any(alarm.set for alarm in status.low_alarms.values())
+    assert status.as_dict()["high_alarms"]["t1"] == {
+        "set": False,
+        "tripped": False,
+        "alarming": False,
+        "temperature": 0,
+        "raw": {"set": False, "tripped": False, "alarming": False, "temperature": 0},
+    }
+    with pytest.raises(TypeError):
+        status.high_alarms["t1"] = core
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        None,
+        [],
+        "set",
+        {"tripped": False, "alarming": False, "temperature": 50},
+        {"set": 1, "tripped": False, "alarming": False, "temperature": 50},
+        {"set": True, "tripped": None, "alarming": False, "temperature": 50},
+        {"set": True, "tripped": False, "alarming": "false", "temperature": 50},
+    ],
+)
+def test_unusable_alarms_are_left_out(status_data, entry):
+    status_data["high_alarm_statuses"]["virtual_core"] = entry
+    status = DeviceStatus.from_data(status_data)
+    assert "virtual_core" not in status.high_alarms
+    assert len(status.high_alarms) == len(SENSORS) - 1
+
+
+@pytest.mark.parametrize("temperature", [None, "54", True, float("nan")])
+def test_unusable_alarm_temperature_keeps_the_alarm(temperature):
+    alarm = AlarmStatus.from_data(
+        {"set": True, "tripped": True, "alarming": True, "temperature": temperature}
+    )
+    assert alarm is not None
+    assert (alarm.set, alarm.tripped, alarm.alarming, alarm.temperature) == (True, True, True, None)
+
+
+@pytest.mark.parametrize("value", ["absent", None, [], "alarms", 0])
+def test_missing_alarms(status_data, value):
+    for key in ("high_alarm_statuses", "low_alarm_statuses"):
+        if value == "absent":
+            status_data.pop(key)
+        else:
+            status_data[key] = value
+    status = DeviceStatus.from_data(status_data)
+    assert status.high_alarms == status.low_alarms == {}
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [(4294967295, 4294967295), (0, 0), (12.0, 12), (12.5, None), ("123", None), (True, None)],
+)
+def test_session_id(status_data, value, expected):
+    status_data["session_id"] = value
+    assert DeviceStatus.from_data(status_data).session_id == expected
+    status_data.pop("session_id")
+    assert DeviceStatus.from_data(status_data).session_id is None
+
+
+def test_status_fields_added_later_are_optional(status_data):
+    status = DeviceStatus.from_data(status_data)
+    values = {item.name: getattr(status, item.name) for item in fields(DeviceStatus)}
+    for name in ("session_id", "high_alarms", "low_alarms"):
+        values.pop(name)
+    older = DeviceStatus(**values)
+    assert older.session_id is None
+    assert older.high_alarms == older.low_alarms == {}
+    assert hash(older) is not None
 
 
 def test_immutable_detached_raw_data(status_data):
@@ -206,6 +293,71 @@ def test_countdown_follows_combustion_ble(mode, kind, state, expected):
     )
     active = mode in ("TIME_TO_REMOVAL", "REMOVAL_AND_RESTING") and kind in ("REMOVAL", "RESTING")
     assert prediction.remaining_seconds == (expected if active else None)
+
+
+def _progress(mode="TIME_TO_REMOVAL", start=20, core=40, setpoint=60):
+    return Prediction.from_data(
+        {
+            "prediction_state": "PROBE_INSERTED",
+            "prediction_mode": mode,
+            "prediction_type": "NONE",
+            "set_point_temperature": setpoint,
+            "heat_start_temperature": start,
+            "estimated_core_c": core,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [("TIME_TO_REMOVAL", 50), ("REMOVAL_AND_RESTING", 50), ("NONE", None), ("FUTURE", None)],
+)
+def test_percent_through_cook_follows_combustion_ble(mode, expected):
+    # Progress doesn't depend on the prediction's state or type, as in combustion_ble.
+    prediction = _progress(mode)
+    assert prediction.percent_through_cook == expected
+    assert prediction.heat_start_temperature == 20
+    assert prediction.estimated_core_temperature == 40
+
+
+@pytest.mark.parametrize(
+    "start,core,setpoint,expected",
+    [
+        (20, 10, 60, 0),
+        (20, 75, 60, 100),
+        (20, 33.33, 60, 33),
+        (60, 70, 60, None),
+        (70, 65, 60, None),
+        (-1e308, 1e308, 1e308, None),
+    ],
+)
+def test_percent_through_cook_bounds(start, core, setpoint, expected):
+    assert _progress(start=start, core=core, setpoint=setpoint).percent_through_cook == expected
+
+
+@pytest.mark.parametrize("value", [None, "40", True, float("nan"), float("inf")])
+@pytest.mark.parametrize("key", ["start", "core", "setpoint"])
+def test_unusable_prediction_temperatures(key, value):
+    prediction = _progress(**{key: value})
+    assert prediction.percent_through_cook is None
+    names = {"start": "heat_start_temperature", "core": "estimated_core_temperature"}
+    assert getattr(prediction, names.get(key, "setpoint")) is None
+
+
+def test_prediction_fields_are_optional():
+    prediction = Prediction("PREDICTING", "TIME_TO_REMOVAL", "REMOVAL", 60, 90)
+    assert prediction.estimated_core_temperature is None
+    assert prediction.percent_through_cook is None
+    assert Prediction.from_data({}).as_dict() == {
+        "state": None,
+        "mode": None,
+        "type": None,
+        "setpoint": None,
+        "remaining_seconds": None,
+        "heat_start_temperature": None,
+        "estimated_core_temperature": None,
+        "percent_through_cook": None,
+    }
 
 
 def test_safecook_fields(status_data):

@@ -1,13 +1,16 @@
-"""Check SafeCook-off reporting and token callback failures against a real account.
+"""Check SafeCook-off and alarm reporting and token callback failures against a real account.
 
 Prompts locally for credentials and writes a redacted report. The report never contains the
-email, password, tokens, account ID, serial numbers or temperatures. Values are included only
-for SafeCook fields and a short list of other fields; everything else is reduced to its type.
+email, password, tokens, account ID, serial numbers or temperature readings. Values are included
+only for SafeCook and alarm fields and a short list of other fields; everything else is reduced to
+its type. Alarm observations say whether each reading was above or below its alarm, not what it
+was.
 
     .venv/bin/python scripts/live_check.py
+    .venv/bin/python scripts/live_check.py --only alarms
 
-Nothing is changed through the cloud. The SafeCook changes are made by hand in the Combustion
-app, so use a probe that isn't in a real cook.
+Nothing is changed through the cloud. SafeCook and alarm changes are made by hand in the
+Combustion app, so use a probe that isn't in a real cook.
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ from combustion_cloud import (
 from combustion_cloud.frozen import thaw
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_OUTPUT = ROOT / "check-results" / "live-check.json"
+OUTPUT_DIRECTORY = ROOT / "check-results"
 CALLBACK_MESSAGE = "Error in token update callback"
 ROTATION_LEAD = 65  # Sockets rotate 30s before expiry; tokens under 60s refresh up front.
 SAFECOOK_KEY = re.compile(r"safe|program", re.IGNORECASE)
@@ -218,15 +221,21 @@ async def sign_in(client: CombustionCloudClient, secrets: Secrets) -> AuthTokens
 
 
 class BrokenCallback:
-    """Fails like a consumer whose storage is unavailable."""
+    """Fails like a consumer whose storage is unavailable, unless ``failing`` is false.
 
-    def __init__(self, secrets: Secrets) -> None:
+    Either way, the tokens it receives are redacted from the report.
+    """
+
+    def __init__(self, secrets: Secrets, *, failing: bool = True) -> None:
         self.calls = 0
         self._secrets = secrets
+        self._failing = failing
 
     def __call__(self, tokens: AuthTokens) -> None:
         self.calls += 1
         self._secrets.add_tokens(tokens)
+        if not self._failing:
+            return
         # Quote the token, as a storage error could, to check that it isn't logged.
         raise RuntimeError(f"Deliberate token callback failure: {tokens.refresh_token}")
 
@@ -402,8 +411,15 @@ def program_mode(observation: Mapping[str, Any]) -> str | None:
     return program.get("mode") if isinstance(program, dict) else None
 
 
+Observer = Callable[[DeviceStatus, str], dict[str, Any]]
+
+
 async def capture(
-    client: CombustionCloudClient, identity: DeviceIdentity, seconds: float
+    client: CombustionCloudClient,
+    identity: DeviceIdentity,
+    seconds: float,
+    describe: Observer = observe,
+    key: Callable[[Mapping[str, Any]], str] = fingerprint,
 ) -> dict[str, Any]:
     """Collect each distinct live report for one probe, then its stored status."""
     variants: dict[str, dict[str, Any]] = {}
@@ -413,10 +429,10 @@ async def capture(
     print(f"  Capturing for {seconds:.0f}s...")
 
     def add(status: DeviceStatus, source: str) -> None:
-        observation = observe(status, source)
+        observation = describe(status, source)
         offset = round(asyncio.get_running_loop().time() - started, 1)
         variant = variants.setdefault(
-            f"{source} {fingerprint(observation)}",
+            f"{source} {key(observation)}",
             {"count": 0, "first_seen_seconds": offset, "first": observation},
         )
         variant["count"] += 1
@@ -457,7 +473,9 @@ def latest(phase: Mapping[str, Any], source: str) -> dict[str, Any] | None:
     return observation
 
 
-async def choose_probe(client: CombustionCloudClient, report: Report) -> DeviceIdentity | None:
+async def choose_probe(
+    client: CombustionCloudClient, report: Report, describe: Observer = observe
+) -> DeviceIdentity | None:
     snapshot = await client.get_snapshot()
     probes: list[DeviceIdentity] = []
     devices: list[dict[str, Any]] = []
@@ -473,7 +491,7 @@ async def choose_probe(client: CombustionCloudClient, report: Report) -> DeviceI
                 "type": identity.product_type,
                 "live": fresh,
                 "error": None if error is None else type(error).__name__,
-                "stored": None if status is None else observe(status, "stored"),
+                "stored": None if status is None else describe(status, "stored"),
             }
         )
         if identity.product_type == ProductType.PROBE:
@@ -564,6 +582,179 @@ async def check_safecook(client: CombustionCloudClient, report: Report, seconds:
     print("\nRestore the probe's SafeCook setting in the app if you want it back.")
 
 
+# --- Alarms
+
+ALARM_KEYS = ("high_alarm_statuses", "low_alarm_statuses")
+UNSET_ALARM = {"set": False, "tripped": False, "alarming": False, "temperature": 0}
+
+
+def readings(status: DeviceStatus) -> dict[str, float | None]:
+    """Each alarm sensor's reading, by the name the alarm payloads use."""
+    found: dict[str, float | None] = {
+        f"t{number}": value for number, value in enumerate(status.temperatures, 1)
+    }
+    for sensor in ("core", "surface", "ambient"):
+        found[f"virtual_{sensor}"] = status.virtual_temperature(sensor)
+    return found
+
+
+def compare(reading: float | None, alarm: Any) -> str:
+    if reading is None or isinstance(alarm, bool) or not isinstance(alarm, (int, float)):
+        return "unknown"
+    return "above" if reading > alarm else "below" if reading < alarm else "equal"
+
+
+def observe_alarms(status: DeviceStatus, source: str) -> dict[str, Any]:
+    """Alarms other than unset ones, with how each reading compared, but not the reading."""
+    raw: dict[str, Any] = thaw(status.raw)
+    now = datetime.now(UTC)
+    age = (now - status.sampled_at).total_seconds() if status.sampled_at else None
+    current = readings(status)
+    reported: dict[str, Any] = {}
+    parsed: dict[str, Any] = {}
+    summary: list[str] = []
+    for name, alarms in zip(ALARM_KEYS, (status.high_alarms, status.low_alarms), strict=True):
+        payload = raw.get(name, "<absent>")
+        if not isinstance(payload, dict):
+            reported[name] = payload
+            continue
+        notable = {
+            sensor: {**entry, "reading": compare(current.get(sensor), entry.get("temperature"))}
+            if isinstance(entry, dict)
+            else entry
+            for sensor, entry in payload.items()
+            if entry != UNSET_ALARM
+        }
+        reported[name] = {"unset": len(payload) - len(notable), "others": notable}
+        parsed[name] = {
+            "read": len(alarms),
+            "unreadable": sorted(set(payload) - set(alarms)),
+            "others": {
+                sensor: without_raw(thaw(alarm))
+                for sensor, alarm in alarms.items()
+                if sensor in notable
+            },
+        }
+        for sensor, entry in notable.items():
+            flags = [flag for flag in ("set", "tripped", "alarming") if entry.get(flag) is True]
+            summary.append(f"{name.split('_')[0]} {sensor}: {'+'.join(flags) or 'not set'}")
+    return {
+        "source": source,
+        "sample_age_seconds": None if age is None else round(age, 1),
+        "reported_as": "; ".join(summary) or "no alarms set",
+        "alarms": reported,
+        "library_reads": parsed,
+        "other": {key: raw[key] for key in SAFE_FIELDS if key in raw},
+        "shape": shape(raw),
+    }
+
+
+def alarm_fingerprint(observation: Mapping[str, Any]) -> str:
+    return json.dumps(observation["alarms"], sort_keys=True)
+
+
+def alarm_flag(observation: Mapping[str, Any] | None, flag: str) -> bool | None:
+    """Whether any reported high alarm has a flag set; ``None`` without an observation."""
+    if observation is None:
+        return None
+    high = observation["alarms"].get("high_alarm_statuses")
+    if not isinstance(high, dict):
+        return None
+    return any(
+        isinstance(entry, dict) and entry.get(flag) is True for entry in high["others"].values()
+    )
+
+
+async def check_alarms(client: CombustionCloudClient, report: Report, seconds: float) -> None:
+    print("Keep the Combustion app open near the probe, and the probe out of its charger.")
+    identity = await choose_probe(client, report, observe_alarms)
+    if identity is None:
+        return
+    report.data["captured_device"] = identity.serial_number
+    phases: dict[str, Any] = {}
+    report.data["alarm_phases"] = phases
+
+    async def run(name: str) -> dict[str, Any]:
+        result = await capture(client, identity, seconds, observe_alarms, alarm_fingerprint)
+        phases.setdefault(name, []).append(result)
+        report.save()
+        for source in ("live", "stored"):
+            seen = latest(result, source)
+            print(f"  {source}: {seen['reported_as'] if seen else 'nothing received'}")
+        return result
+
+    steps = (
+        (
+            "set",
+            "Step 1 of 4: SET. In the app, set a HIGH alarm on this probe's core, 3-5 degrees\n"
+            "above its current core reading. Leave the probe at room temperature.",
+            "Press Enter once the app shows the alarm set: ",
+        ),
+        (
+            "sounding",
+            "Step 2 of 4: SOUNDING. Warm the probe's tip in your closed hand, or in a mug of warm\n"
+            "tap water, until the app sounds the alarm. Don't silence it, and keep it warm.",
+            "Press Enter once the alarm sounds: ",
+        ),
+        (
+            "silenced",
+            "Step 3 of 4: SILENCED. Silence the alarm in the app, and keep the probe warm.",
+            "Press Enter once it is silenced: ",
+        ),
+        (
+            "off",
+            "Step 4 of 4: OFF. Put the probe down, then turn the high alarm itself off in the\n"
+            "app. Silencing isn't enough: the app should no longer show the alarm's bell.",
+            "Press Enter once the app shows no alarm: ",
+        ),
+    )
+    results: dict[str, dict[str, Any]] = {}
+    for name, instructions, prompt in steps:
+        print(f"\n{instructions}")
+        if ask(prompt + "(or type s to skip) ").lower() == "s":
+            continue
+        results[name] = await run(name)
+        # Silencing is easily taken for turning off, which would leave nothing to report.
+        while name == "off" and alarm_flag(latest(results[name], "live"), "set"):
+            print("  The alarm is still reported as set.")
+            if ask("Turn it off and type r to capture again, or press Enter: ").lower() != "r":
+                break
+            results[name] = await run(name)
+
+    expectations = (
+        ("set", "set", True, "An alarm set in the app is reported as set"),
+        ("sounding", "alarming", True, "A sounding alarm is reported as alarming"),
+        ("sounding", "tripped", True, "A sounding alarm is reported as tripped"),
+        ("silenced", "alarming", False, "A silenced alarm is not reported as alarming"),
+        ("off", "set", False, "An alarm turned off is not reported as set"),
+    )
+    for phase, flag, expected, name in expectations:
+        for source in ("live", "stored"):
+            seen = latest(results[phase], source) if phase in results else None
+            value = alarm_flag(seen, flag)
+            report.check(
+                f"{name} ({source})",
+                None if value is None else value == expected,
+                reported_as=seen and seen["reported_as"],
+            )
+    unreadable = sorted(
+        {
+            f"{name} {sensor}"
+            for result in results.values()
+            for variant in result["variants"]
+            for observation in (variant["first"], variant["last"])
+            for name, parsed in observation["library_reads"].items()
+            for sensor in parsed["unreadable"]
+        }
+    )
+    report.check(
+        "The library reads every reported alarm",
+        not unreadable if results else None,
+        unreadable=unreadable,
+    )
+    print("\nRestore the probe's alarms in the app if you want them back.")
+
+
 # --- Entry point
 
 
@@ -577,10 +768,11 @@ async def step(report: Report, name: str, action: Callable[[], Awaitable[None]])
 
 
 async def run_checks(args: argparse.Namespace, report: Report, logs: LogCapture) -> None:
-    callback = BrokenCallback(report.secrets)
+    # Only the callback check needs saving to fail; elsewhere it would just add errors to the log.
+    callback = BrokenCallback(report.secrets, failing=args.only in (None, "callback"))
     async with CombustionCloudClient(on_token_update=callback) as client:
         original = await sign_in(client, report.secrets)
-        if args.only != "safecook":
+        if args.only in (None, "callback"):
             # Register serial numbers first, so that the log check covers them.
             for number, identity in enumerate((await client.get_account()).devices, 1):
                 report.secrets.add_device(identity, f"<device-{number}>")
@@ -589,18 +781,29 @@ async def run_checks(args: argparse.Namespace, report: Report, logs: LogCapture)
                 "Token callback",
                 lambda: check_callback(client, callback, original, logs, report),
             )
-        if args.only != "callback":
+        if args.only in (None, "safecook"):
             await step(report, "SafeCook", lambda: check_safecook(client, report, args.seconds))
+        if args.only in (None, "alarms"):
+            await step(report, "Alarms", lambda: check_alarms(client, report, args.seconds))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--only", choices=("callback", "safecook"), help="run one set of checks")
+    parser.add_argument(
+        "--only", choices=("callback", "safecook", "alarms"), help="run one set of checks"
+    )
     parser.add_argument("--seconds", type=float, default=45, help="length of each capture")
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="report path; by default check-results/live-check.json, or <check>-check.json",
+    )
     args = parser.parse_args()
+    if args.output is None:
+        # Separate files, so that checking one thing keeps earlier reports of the others.
+        args.output = OUTPUT_DIRECTORY / f"{args.only or 'live'}-check.json"
     if not sys.stdin.isatty():
         parser.error("run this in a terminal, so that credentials can be entered privately")
     if not Path(combustion_cloud.__file__).resolve().is_relative_to(ROOT / "src"):
